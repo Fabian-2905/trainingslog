@@ -364,7 +364,7 @@ function setSync(st){
   if(saveFailed){el.textContent='Speichern fehlgeschlagen';el.dataset.s='error';return;}
   el.textContent=t;el.dataset.s=syncState==='local'?'cloud':syncState;
 }
-function touch(s){dirty.add(s.id);saveLocal();schedule();syncQueue(s.id);}
+function touch(s){s.u=Date.now();dirty.add(s.id);saveLocal();schedule();syncQueue(s.id);}
 function schedule(){clearTimeout(ft);ft=setTimeout(flush,500);if(DB)setSync('saving');}
 function flush(){
   chain=chain.then(function(){
@@ -420,10 +420,46 @@ function connectWidget(){
   if(!v){setQ([]);syncStatus('Nicht verbunden');return;}
   var d=new Date();d.setDate(d.getDate()-6);var from=ds(d);
   var ids=allSessions().filter(function(x){return x.date>=from;}).map(function(x){return x.id;}).filter(function(i){return calContent(i).done>0;});
-  setQ(ids);syncStatus(ids.length?'Sendet …':'Verbunden');syncFlush();
+  setQ(ids);syncStatus(ids.length?'Sendet …':'Verbunden');syncBoth();
 }
-window.addEventListener('online',syncFlush);
-document.addEventListener('visibilitychange',syncFlush);
+/* Sätze, die im Widget eingetragen wurden, aus dem Kalender holen */
+var pulling=false;
+function readSets(t){
+  var n=function(x){return parseFloat(String(x).replace(/\./g,'').replace(',','.'));};
+  var one=/^([\d.,]+) kg × (.+)$/.exec(t);
+  return (one?one[2].split(' · ').map(function(r){return [n(one[1]),+r];}):t.split(' · ').map(function(x){var p=x.split('×');return [n(p[0]),+p[1]];}))
+    .filter(function(a){return a[0]>=0&&a[1]>0;});
+}
+function mergeLog(g){
+  var m=/^(\d{4}-\d{2}-\d{2})_(\w+)$/.exec(g.id||'');if(!m||getQ().indexOf(g.id)>=0)return false;
+  var day=dayById(m[2]),s=S.sessions[g.id];if(!day||(s&&(s.u||0)>=g.updated))return false;
+  var remote={},changed=false;
+  (g.lines||[]).forEach(function(l){var i=l.indexOf(' · ');if(i>0&&l.indexOf('trainingslog:')<0)remote[l.slice(0,i)]=readSets(l.slice(i+3));});
+  exAll(day,s).forEach(function(e){
+    var cur=(s&&s.sets[e.k])||[],r=remote[e.n]||[];
+    if(JSON.stringify(cur.filter(okSet).map(function(x){return [x.w,x.r];}))===JSON.stringify(r))return;
+    if(!s)s=S.sessions[g.id]={id:g.id,date:m[1],day:m[2],sets:{}};
+    var arr=r.map(function(a){return {w:a[0],r:a[1],d:true};});
+    var len=Math.max(cur.length,e.s||0,arr.length),rest=cur.filter(function(x){return !okSet(x);});
+    while(arr.length<len)arr.push(rest.shift()||{w:null,r:null,d:false});
+    s.sets[e.k]=arr;changed=true;
+  });
+  if(changed)s.u=g.updated;
+  return changed;
+}
+function syncPull(){
+  var url=syncUrl();if(!url||pulling||document.visibilityState==='hidden')return;
+  pulling=true;
+  fetch(url,{cache:'no-store'}).then(function(r){return r.json();}).then(function(j){
+    pulling=false;if(!j||!j.ok)return;
+    var n=(j.logs||[]).filter(mergeLog).length;if(!n)return;
+    saveLocal();var a=document.activeElement;if(!a||a.tagName!=='INPUT')render();
+    toast('Aus dem Widget übernommen');
+  }).catch(function(){pulling=false;});
+}
+function syncBoth(){syncFlush();syncPull();}
+window.addEventListener('online',syncBoth);
+document.addEventListener('visibilitychange',syncBoth);
 
 /* ---------- Sitzungen ---------- */
 function getSession(date,day){return S.sessions[sid(date,day)];}
@@ -876,7 +912,7 @@ document.addEventListener('focusout',function(){
 });
 
 try{if(navigator.storage&&navigator.storage.persist)navigator.storage.persist();}catch(e){}
-loadLocal();render();setSync('local');syncFlush();if('serviceWorker' in navigator)navigator.serviceWorker.register('sw.js').catch(function(){});
+loadLocal();render();setSync('local');syncBoth();if('serviceWorker' in navigator)navigator.serviceWorker.register('sw.js').catch(function(){});
 })();
 </script>
 </body>
