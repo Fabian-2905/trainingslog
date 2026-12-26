@@ -364,7 +364,7 @@ function setSync(st){
   if(saveFailed){el.textContent='Speichern fehlgeschlagen';el.dataset.s='error';return;}
   el.textContent=t;el.dataset.s=syncState==='local'?'cloud':syncState;
 }
-function touch(s){dirty.add(s.id);saveLocal();schedule();}
+function touch(s){dirty.add(s.id);saveLocal();schedule();syncQueue(s.id);}
 function schedule(){clearTimeout(ft);ft=setTimeout(flush,500);if(DB)setSync('saving');}
 function flush(){
   chain=chain.then(function(){
@@ -381,6 +381,50 @@ function softRender(){
   if(a&&V.contains(a)&&/INPUT|SELECT/.test(a.tagName)){S.def=true;return;}
   render();
 }
+/* ---------- Widget-Verbindung (eigenes Google-Skript -> Kalender) ---------- */
+var LSU='trainingslog.sync',LSQ='trainingslog.queue',ST=0,sending=false,syncMsg='';
+function syncUrl(){try{return localStorage.getItem(LSU)||'';}catch(e){return '';}}
+function getQ(){try{return JSON.parse(localStorage.getItem(LSQ)||'[]');}catch(e){return [];}}
+function setQ(q){try{localStorage.setItem(LSQ,JSON.stringify(q));}catch(e){}}
+function syncQueue(id){if(!syncUrl())return;var q=getQ().filter(function(x){return x!==id;});q.push(id);setQ(q);clearTimeout(ST);ST=setTimeout(syncFlush,4000);}
+function calContent(id){
+  var s=S.sessions[id],day=s&&dayById(s.day),t=0,d=0,lines=[];
+  if(!day)return {id:id,done:0};
+  exAll(day,s).forEach(function(e){
+    if((s.hide||[]).indexOf(e.k)>=0)return;
+    var a=s.sets[e.k],n=a?a.filter(okSet).length:0;
+    t+=a?a.length:e.s;d+=n;
+    if(n)lines.push(e.n+' · '+setsStr(a));
+  });
+  return {id:id,done:d,summary:'Training: '+day.name+' · '+d+'/'+t+' Sätze',description:lines.concat(['trainingslog:'+id]).join('\n')};
+}
+function syncStatus(t){syncMsg=t;var el=$('#syncmsg');if(el)el.textContent=t;}
+function syncFlush(){
+  clearTimeout(ST);
+  var url=syncUrl(),q=getQ();
+  if(!url||!q.length||sending)return;
+  sending=true;
+  var id=q[0],body=JSON.stringify(calContent(id));
+  fetch(url,{method:'POST',body:body,keepalive:true}).then(function(r){return r.json();}).then(function(j){
+    if(!j||!j.ok)throw new Error('abgelehnt');
+    /* nur streichen, wenn sich seit dem Senden nichts geändert hat */
+    if(JSON.stringify(calContent(id))===body)setQ(getQ().filter(function(x){return x!==id;}));
+    sending=false;
+    if(getQ().length)syncFlush();else syncStatus('Ans Widget gesendet');
+  }).catch(function(){sending=false;syncStatus('Senden fehlgeschlagen, wird später erneut versucht');});
+}
+function connectWidget(){
+  var v=($('#syncurl').value||'').trim();
+  if(v&&v.indexOf('https://script.google.com/macros/s/')!==0){toast('Das ist nicht der richtige Link');return;}
+  try{localStorage.setItem(LSU,v);}catch(e){toast('Speichern nicht möglich');return;}
+  if(!v){setQ([]);syncStatus('Nicht verbunden');return;}
+  var d=new Date();d.setDate(d.getDate()-6);var from=ds(d);
+  var ids=allSessions().filter(function(x){return x.date>=from;}).map(function(x){return x.id;}).filter(function(i){return calContent(i).done>0;});
+  setQ(ids);syncStatus(ids.length?'Sendet …':'Verbunden');syncFlush();
+}
+window.addEventListener('online',syncFlush);
+document.addEventListener('visibilitychange',syncFlush);
+
 /* ---------- Sitzungen ---------- */
 function getSession(date,day){return S.sessions[sid(date,day)];}
 function sess(day){var id=sid(S.date,day.id),s=S.sessions[id];if(!s)s=S.sessions[id]={id:id,date:S.date,day:day.id,sets:{}};return s;}
@@ -722,6 +766,7 @@ function vPlan(){
     }).join('')+'</section>';
   });
   h+='<section class="sec"><h2>Wochenziel Sätze<span>'+TOTAL+' gesamt</span></h2><p class="note" style="margin:0">'+MUSC.map(function(m){return m+' '+TARGET[m];}).join(' · ')+'</p></section>';
+  h+='<section class="sec"><h2>Widget</h2><p class="note" style="margin:0">Füge hier deinen geheimen Link ein.</p><label class="lab">Link<input id="syncurl" type="url" autocomplete="off" autocapitalize="off" value="'+esc(syncUrl())+'"></label><button class="btn pri" data-act="wconnect">Verbinden</button><p class="note" style="margin:0" id="syncmsg">'+esc(syncMsg||(syncUrl()?'Verbunden':'Nicht verbunden'))+'</p></section>';
   h+='<section class="sec"><h2>Backup</h2><p class="note" style="margin:0">Deine Einträge liegen nur auf diesem Handy. Speichere ab und zu eine Sicherung in „Dateien“.</p><button class="btn pri" data-act="bsave">Sicherung speichern</button><button class="btn" data-act="bload">Sicherung oder alte Einträge laden</button><input type="file" id="bfile" data-act="bfile" accept=".json,application/json" hidden><button class="btn" data-act="export">Alle Sätze als CSV speichern</button></section>';
   return h;
 }
@@ -757,7 +802,7 @@ function loadBackup(file){
     if(clash&&!window.confirm(clash+' Einheiten gibt es schon. Mit dem Stand aus der Datei überschreiben?'))return;
     ids.forEach(function(id){S.sessions[id]=j.sessions[id];delete S.sessions[id].cal;});
     for(var k in (j.ov||{}))S.ov[k]=j.ov[k];
-    saveLocal();render();setSync('local');toast(saveFailed?'Speichern fehlgeschlagen':ids.length+' Einheiten geladen');
+    saveLocal();render();setSync('local');ids.forEach(function(i){if(j.sessions[i].date>=todayStr())syncQueue(i);});toast(saveFailed?'Speichern fehlgeschlagen':ids.length+' Einheiten geladen');
   };
   rd.readAsText(file);
 }
@@ -779,7 +824,7 @@ document.addEventListener('click',function(e){
   else if(a==='htog'){S.open[el.dataset.id]=!S.open[el.dataset.id];S.del=null;render();}
   else if(a==='hopen'){var s=S.sessions[el.dataset.id];S.date=s.date;S.day=s.day;S.tab='today';render();window.scrollTo(0,0);}
   else if(a==='hdel'){
-    if(S.del===el.dataset.id){var gone=S.sessions[el.dataset.id];delete S.sessions[el.dataset.id];dirty.add(el.dataset.id);S.del=null;saveLocal();schedule();render();}
+    if(S.del===el.dataset.id){var gone=S.sessions[el.dataset.id];delete S.sessions[el.dataset.id];syncQueue(el.dataset.id);dirty.add(el.dataset.id);S.del=null;saveLocal();schedule();render();}
     else{S.del=el.dataset.id;render();}
   }
   else if(a==='metric'){S.metric=el.dataset.m;render();}
@@ -787,6 +832,7 @@ document.addEventListener('click',function(e){
   else if(a==='radj')adjTimer(+el.dataset.d);
   else if(a==='rstop')stopTimer();
   else if(a==='export')exportCSV();
+  else if(a==='wconnect')connectWidget();
   else if(a==='bsave')saveBackup();
   else if(a==='bload')$('#bfile').click();
   else if(a==='afopen'){S.af={pick:'new',name:'',m:'Brust',s:'3',lo:'8',hi:'12',w:''};render();}
@@ -830,7 +876,7 @@ document.addEventListener('focusout',function(){
 });
 
 try{if(navigator.storage&&navigator.storage.persist)navigator.storage.persist();}catch(e){}
-loadLocal();render();setSync('local');if('serviceWorker' in navigator)navigator.serviceWorker.register('sw.js').catch(function(){});
+loadLocal();render();setSync('local');syncFlush();if('serviceWorker' in navigator)navigator.serviceWorker.register('sw.js').catch(function(){});
 })();
 </script>
 </body>
